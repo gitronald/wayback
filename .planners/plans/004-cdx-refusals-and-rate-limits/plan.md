@@ -1,8 +1,8 @@
 ---
 id: 4
 slug: cdx-refusals-and-rate-limits
-status: draft
-branch:
+status: active
+branch: feature/004-cdx-refusals-and-rate-limits
 created: 2026-11-06T23:02:39-08:00
 concluded:
 pr:
@@ -170,6 +170,14 @@ Also check:
 - Paged CDX queries (`page`, `pageSize`). If they are ever added, keep
   `pageSize` at 9 or below (EDGI issue #205).
 - Save Page Now.
+
+## Log
+
+- **2026-12-13T14:58:18-08:00** — Activated.
+  - Branch: `feature/004-cdx-refusals-and-rate-limits`
+  - Base: `dev` at `e4befe8`
+  - Worktree: `.worktrees/004-cdx-refusals-and-rate-limits`
+  - PR: pending
 
 ## Handoff
 
