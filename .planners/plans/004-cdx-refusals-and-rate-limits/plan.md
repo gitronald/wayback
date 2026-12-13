@@ -1,7 +1,7 @@
 ---
 id: 4
 slug: cdx-refusals-and-rate-limits
-status: active
+status: implemented
 branch: feature/004-cdx-refusals-and-rate-limits
 created: 2026-11-06T23:02:39-08:00
 concluded:
@@ -198,6 +198,7 @@ Also check:
     - Not verified: no request was sent to web.archive.org. The 403 page, the 429, and the paged answer are stubbed from the plan's findings and waybackpy's paging code, and none was seen live through the new code
     - Left for the owner: the minor release (step 6)
 - **2026-12-13T15:04:33-08:00** — PR opened: https://github.com/gitronald/wayback/pull/26
+- **2026-12-13T15:04:35-08:00** — Implemented: 3 commits ahead of `dev`.
 
 ## Handoff
 
