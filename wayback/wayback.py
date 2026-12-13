@@ -547,9 +547,11 @@ def _page_lines(text: str) -> tuple[list[str], str | None]:
     A page's CDX lines and the resume key it ends with, if any. A page that
     is not the last ends with a blank line and then the key.
     """
-    lines = text.strip().splitlines()
+    # Only the end is trimmed: a page with no records opens with the blank
+    # line. A record after a stray blank line is not a key
+    lines = text.rstrip().splitlines()
     resume_key = None
-    if len(lines) >= 3 and not lines[-2].strip():
+    if len(lines) >= 2 and not lines[-2].strip() and _record(lines[-1]) is None:
         resume_key = lines[-1].strip()
         lines = lines[:-2]
     return [line for line in lines if line.strip()], resume_key
@@ -561,9 +563,7 @@ def _record(line: str) -> dict[str, str] | None:
     if len(fields) != 7:
         return None
     urlkey, timestamp, original, mimetype, statuscode, digest, length = fields
-    try:
-        datetime.strptime(timestamp, "%Y%m%d%H%M%S")
-    except ValueError:
+    if len(timestamp) != 14 or not timestamp.isascii() or not timestamp.isdigit():
         return None
     return {
         "urlkey": urlkey,
@@ -590,8 +590,6 @@ def _fetch(
     One attempt at a lookup: every page of the answer, as records, and the
     HTTP status of the last response. A page after the first waits its turn.
     """
-    check_filters(params["filters"])
-    check_collapses(params["collapses"])
     payload: dict[str, str] = {}
     if params["start_timestamp"]:
         payload["from"] = params["start_timestamp"]
@@ -640,6 +638,9 @@ def _records(
     event per attempt and a `retry` event per retry. `params` come from
     `_params`, with the end timestamp and filters resolved.
     """
+    # Checked once, before the lookup takes a turn or sends anything
+    check_filters(params["filters"])
+    check_collapses(params["collapses"])
     while True:
         stats.attempts += 1
         attempt = stats.attempts
@@ -677,6 +678,9 @@ def _records(
                 _pacer.hold(e.pause)
             elif _is_refused_connection(e):
                 streak = _refusals.refused()
+            elif isinstance(e, requests.ReadTimeout):
+                # The connection was accepted before the answer stalled
+                _refusals.reset()
             request(outcome=outcome, n_records=None, **fields)
             if streak >= REFUSED_STREAK:
                 raise ArchiveUnreachable(streak, e) from e

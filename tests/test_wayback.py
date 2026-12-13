@@ -1152,3 +1152,43 @@ def test_batch_stops_when_the_archive_is_unreachable(tmp_path, clock, flaky) -> 
     assert batch["n_urls"] == 3
     assert [r["status"] for r in batch["results"]] == ["saved", "error"]
     assert "c.example" not in {c["url"] for c in flaky.calls}
+
+
+# Edges of a page, a record, and a turn
+
+
+def test_read_timeout_ends_the_refused_streak(clock, flaky) -> None:
+    # A request that stalled was accepted first, so the streak starts over
+    refused = [requests.ConnectionError("refused") for _ in range(2)]
+    flaky.errors = [*refused, requests.ReadTimeout("timed out"), *refused]
+    records = wayback.get_url_records("example.com", min_interval=0, max_retries=5)
+    assert len(records) == 1
+    assert len(flaky.calls) == 6
+
+
+def test_page_with_no_records_still_follows_its_resume_key(clock, fake_cdx) -> None:
+    fake_cdx.errors = [
+        _response(body="\ncom%2Cexample%29%2F+20200103\n"),
+        _response(body=_snapshot("20200103000000") + "\n"),
+    ]
+    records = wayback.get_url_records("example.com", min_interval=0)
+    assert [r["timestamp"] for r in records] == ["20200103000000"]
+    assert [c["resume_key"] for c in fake_cdx.calls] == [
+        None,
+        "com%2Cexample%29%2F+20200103",
+    ]
+
+
+def test_record_with_a_date_no_calendar_has_is_kept(clock, fake_cdx) -> None:
+    # The archive's timestamps are 14 digits; whether they name a day is its business
+    fake_cdx.rows = [_snapshot("20200230000000")]
+    records = wayback.get_url_records("example.com", min_interval=0)
+    assert [r["timestamp"] for r in records] == ["20200230000000"]
+
+
+def test_invalid_filter_does_not_take_a_turn(clock, fake_cdx) -> None:
+    wayback.wait_turn()
+    with pytest.raises(WaybackError, match="cdx filter syntax"):
+        wayback.get_url_records("example.com", filters=["nonsense"])
+    assert clock.sleeps == []
+    assert fake_cdx.calls == []
