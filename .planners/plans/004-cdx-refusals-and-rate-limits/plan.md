@@ -5,7 +5,7 @@ status: active
 branch: feature/004-cdx-refusals-and-rate-limits
 created: 2026-11-06T23:02:39-08:00
 concluded:
-pr:
+pr: https://github.com/gitronald/wayback/pull/26
 ---
 
 # Report CDX refusals and follow the archive's rate limits
@@ -197,6 +197,7 @@ Also check:
     - Checks at this commit: ruff format, ruff check, pyrefly (0 errors), pytest
     - Not verified: no request was sent to web.archive.org. The 403 page, the 429, and the paged answer are stubbed from the plan's findings and waybackpy's paging code, and none was seen live through the new code
     - Left for the owner: the minor release (step 6)
+- **2026-12-13T15:04:33-08:00** — PR opened: https://github.com/gitronald/wayback/pull/26
 
 ## Handoff
 
