@@ -1,10 +1,10 @@
 ---
 id: 4
 slug: cdx-refusals-and-rate-limits
-status: implemented
+status: done
 branch: feature/004-cdx-refusals-and-rate-limits
 created: 2026-11-06T23:02:39-08:00
-concluded:
+concluded: 2026-12-13T15:38:35-08:00
 pr: https://github.com/gitronald/wayback/pull/26
 ---
 
