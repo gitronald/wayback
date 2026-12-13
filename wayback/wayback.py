@@ -19,7 +19,13 @@ from typing import TYPE_CHECKING, TypedDict
 
 import requests
 import tqdm
-from waybackpy import WaybackMachineCDXServerAPI
+from waybackpy.cdx_utils import (
+    check_collapses,
+    check_filters,
+    check_for_blocked_site,
+    full_url,
+)
+from waybackpy.exceptions import WaybackError
 
 if TYPE_CHECKING:
     import polars as pl
@@ -39,16 +45,29 @@ DEFAULT_UA = _default_user_agent()
 # Where the deprecated `save_log=True` writes when no `log_path` is given
 LOG_PATH = "data/wayback-runs.jsonl"
 
-# Seconds kept between any two lookups the package starts in a process
-MIN_INTERVAL = 5.0
-# Retries of a refused or throttled lookup, on top of waybackpy's own
+# The CDX server's search endpoint, which every lookup queries
+CDX_ENDPOINT = "https://web.archive.org/cdx/search/cdx"
+# Records asked for in one request; a longer answer comes in several pages
+CDX_PAGE_LIMIT = 25000
+
+# Seconds kept between any two requests the package paces in a process
+MIN_INTERVAL = 10.0
+# Seconds a lookup's request may take to connect, or to send its next bytes
+REQUEST_TIMEOUT = 60.0
+# Retries of a lookup that was refused a connection, timed out, or got a 5xx
 MAX_RETRIES = 3
 # Base of the exponential backoff between retries, in seconds
 BACKOFF_SECONDS = 5.0
-# Longest wait a server's `Retry-After` can impose on one retry, in seconds
+# Longest wait a server's `Retry-After` can impose, in seconds
 MAX_RETRY_AFTER = 300.0
-# HTTP statuses retried when an error carries its response
-RETRY_STATUSES = frozenset({429, 503})
+# HTTP statuses that are retried
+RETRY_STATUSES = frozenset({500, 502, 503, 504})
+# Seconds every lookup is held after a 429 that names no `Retry-After`
+RATE_LIMIT_PAUSE = 60.0
+# Refused connections in a row, across lookups, that raise `ArchiveUnreachable`
+REFUSED_STREAK = 3
+# Characters of a response body an error keeps
+BODY_EXCERPT = 300
 
 # Fields of a record from `get_url_records`, in order
 RECORD_COLUMNS = [
@@ -79,8 +98,94 @@ Event = dict[str, object]
 EventHandler = Callable[[Event], None]
 
 
+class CDXResponseError(WaybackError):
+    """
+    The CDX server answered a lookup with something other than CDX data: a
+    status outside 2xx, or a 2xx body that is not CDX text. Subclasses
+    waybackpy's `WaybackError`.
+
+    Attributes:
+        status (int): The response's HTTP status.
+        content_type (str | None): Its `Content-Type` header.
+        url (str): The request URL.
+        body (str): The first `BODY_EXCERPT` characters of its body.
+        retry_after (float | None): Seconds its `Retry-After` header names,
+            between 0 and `MAX_RETRY_AFTER`, or `None` without a usable one.
+    """
+
+    what = "was not answered with CDX data"
+
+    def __init__(
+        self,
+        status: int,
+        content_type: str | None,
+        url: str,
+        body: str,
+        retry_after: float | None = None,
+    ) -> None:
+        self.status = status
+        self.content_type = content_type
+        self.url = url
+        self.body = body[:BODY_EXCERPT]
+        self.retry_after = retry_after
+        excerpt = " ".join(self.body.split())
+        super().__init__(
+            f"CDX lookup {self.what}: HTTP {status} "
+            f"({content_type or 'no content type'}) from {url}: {excerpt}"
+        )
+
+
+class CDXRefused(CDXResponseError):
+    """The CDX server refused the query (401 or 403). It is not retried."""
+
+    what = "was refused"
+
+
+class RateLimited(CDXResponseError):
+    """
+    The CDX server answered 429. The lookup is not retried, and every request
+    the package paces in the process is held for `pause` seconds.
+
+    Attributes:
+        pause (float): Seconds the pacer is held: `retry_after`, or
+            `RATE_LIMIT_PAUSE` when the response named none.
+    """
+
+    what = "was rate limited"
+
+    def __init__(
+        self,
+        status: int,
+        content_type: str | None,
+        url: str,
+        body: str,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(status, content_type, url, body, retry_after)
+        self.pause = RATE_LIMIT_PAUSE if retry_after is None else retry_after
+
+
+class ArchiveUnreachable(WaybackError):
+    """
+    Connections to the archive were refused `REFUSED_STREAK` times in a row,
+    across lookups. Raised in place of another retry: the archive throttles by
+    refusing connections, and a block can outlast a backoff. Stop, and wait
+    before trying again.
+
+    Attributes:
+        streak (int): Refused connections in a row so far.
+    """
+
+    def __init__(self, streak: int, error: Exception) -> None:
+        self.streak = streak
+        super().__init__(
+            f"{streak} connections to the archive refused in a row; "
+            f"stop and wait before trying again: {error}"
+        )
+
+
 class _Pacer:
-    """Keep a minimum gap between lookups, across every caller in a process."""
+    """Keep a minimum gap between requests, across every caller in a process."""
 
     def __init__(
         self,
@@ -90,29 +195,79 @@ class _Pacer:
         self.clock = clock
         self.sleep = sleep
         self._last: float | None = None
+        self._held_until: float | None = None
         self._lock = threading.Lock()
 
     def wait(self, min_interval: float) -> float:
         """
-        Sleep until `min_interval` seconds have passed since the last lookup.
+        Sleep until `min_interval` seconds have passed since the last request,
+        and until any hold has ended.
 
         Returns:
-            float: Seconds slept, 0 when the gap had already passed.
+            float: Seconds slept, 0 when there was nothing to wait for.
         """
         with self._lock:
             now = self.clock()
-            slept = 0.0
+            ready = now
             if self._last is not None:
-                gap = self._last + min_interval - now
-                if gap > 0:
-                    self.sleep(gap)
-                    slept = gap
-                    now = self.clock()
+                ready = max(ready, self._last + min_interval)
+            if self._held_until is not None:
+                ready = max(ready, self._held_until)
+            slept = 0.0
+            if ready > now:
+                slept = ready - now
+                self.sleep(slept)
+                now = self.clock()
             self._last = now
             return slept
 
+    def hold(self, seconds: float) -> None:
+        """Make every `wait` end no sooner than `seconds` from now."""
+        with self._lock:
+            until = self.clock() + seconds
+            if self._held_until is None or until > self._held_until:
+                self._held_until = until
+
+
+class _Streak:
+    """Count refused connections in a row, across every lookup in a process."""
+
+    def __init__(self) -> None:
+        self._count = 0
+        self._lock = threading.Lock()
+
+    def refused(self) -> int:
+        """Count one more refused connection; returns the streak so far."""
+        with self._lock:
+            self._count += 1
+            return self._count
+
+    def reset(self) -> None:
+        """End the streak: the archive answered."""
+        with self._lock:
+            self._count = 0
+
 
 _pacer = _Pacer()
+_refusals = _Streak()
+
+
+def wait_turn(min_interval: float = MIN_INTERVAL) -> float:
+    """
+    Wait for this process's next turn to send the archive a request, as every
+    lookup does before it starts. Call it before a request of your own to
+    web.archive.org (fetching a record's `raw_url`, say), so those requests
+    and the package's lookups keep one gap between them, and wait out a
+    rate-limit pause together.
+
+    Args:
+        min_interval (float): Seconds to keep since the last paced request.
+
+    Returns:
+        float: Seconds slept, 0 when there was nothing to wait for.
+    """
+    return _pacer.wait(min_interval)
+
 
 # Serializes every JsonlEventLog write in the process, so lookups that each
 # build their own writer for one path cannot interleave their lines
@@ -245,30 +400,24 @@ def _resolve_filters(filters: list[str] | None, status: int | None) -> list[str]
     return resolved
 
 
+def _is_refused_connection(error: Exception) -> bool:
+    """Whether a lookup error is a connection the archive did not accept."""
+    # requests' ConnectionError does not subclass the builtin one
+    return isinstance(error, requests.ConnectionError | ConnectionError)
+
+
 def _is_retryable(error: Exception) -> bool:
-    """Whether a lookup error is a refusal or throttle worth retrying."""
-    # requests' ConnectionError covers refused connections; it does not
-    # subclass the builtin one, which is caught too
-    if isinstance(error, requests.ConnectionError | ConnectionError):
+    """Whether a lookup error is worth another attempt after a backoff."""
+    if _is_refused_connection(error) or isinstance(error, requests.Timeout):
         return True
-    # waybackpy's own retries on 500/502/503/504 ran out
-    if isinstance(error, requests.exceptions.RetryError):
-        return True
-    response = getattr(error, "response", None)
-    return isinstance(response, requests.Response) and (
-        response.status_code in RETRY_STATUSES
-    )
+    return isinstance(error, CDXResponseError) and error.status in RETRY_STATUSES
 
 
-def _retry_after(error: Exception) -> float | None:
+def _retry_after(value: str | None) -> float | None:
     """
-    Seconds named by the `Retry-After` header of the error's response, if any,
-    kept between 0 and `MAX_RETRY_AFTER`.
+    Seconds named by a `Retry-After` header value, kept between 0 and
+    `MAX_RETRY_AFTER`; `None` for no header or one that names no wait.
     """
-    response = getattr(error, "response", None)
-    if not isinstance(response, requests.Response):
-        return None
-    value = response.headers.get("Retry-After")
     if value is None:
         return None
     try:
@@ -361,20 +510,137 @@ def _lookup_event(
     finish(outcome="success", n_snapshots=stats.n_snapshots)
 
 
+def _send(url: str, user_agent: str, timeout: float) -> requests.Response:
+    """One GET to the CDX server: the only place a lookup touches the network."""
+    return requests.get(url, headers={"User-Agent": user_agent}, timeout=timeout)
+
+
+def _response_error(
+    kind: type[CDXResponseError], response: requests.Response, request_url: str
+) -> CDXResponseError:
+    """A `kind` error describing `response`."""
+    return kind(
+        response.status_code,
+        response.headers.get("Content-Type"),
+        request_url,
+        response.text,
+        _retry_after(response.headers.get("Retry-After")),
+    )
+
+
+def _cdx_text(response: requests.Response, url: str, request_url: str) -> str:
+    """The response's CDX text, or the error its status or body calls for."""
+    check_for_blocked_site(response, url)
+    status = response.status_code
+    if status in (401, 403):
+        raise _response_error(CDXRefused, response, request_url)
+    if status == 429:
+        raise _response_error(RateLimited, response, request_url)
+    # CDX data is plain text, so a body that opens a tag is an error page
+    if not 200 <= status < 300 or response.text.lstrip().startswith("<"):
+        raise _response_error(CDXResponseError, response, request_url)
+    return response.text
+
+
+def _page_lines(text: str) -> tuple[list[str], str | None]:
+    """
+    A page's CDX lines and the resume key it ends with, if any. A page that
+    is not the last ends with a blank line and then the key.
+    """
+    # Only the end is trimmed: a page with no records opens with the blank
+    # line. A record after a stray blank line is not a key
+    lines = text.rstrip().splitlines()
+    resume_key = None
+    if len(lines) >= 2 and not lines[-2].strip() and _record(lines[-1]) is None:
+        resume_key = lines[-1].strip()
+        lines = lines[:-2]
+    return [line for line in lines if line.strip()], resume_key
+
+
+def _record(line: str) -> dict[str, str] | None:
+    """A CDX line as a record, or `None` when it is not a CDX line."""
+    fields = line.split(" ")
+    if len(fields) != 7:
+        return None
+    urlkey, timestamp, original, mimetype, statuscode, digest, length = fields
+    if len(timestamp) != 14 or not timestamp.isascii() or not timestamp.isdigit():
+        return None
+    return {
+        "urlkey": urlkey,
+        "timestamp": timestamp,
+        "original": original,
+        "mimetype": mimetype,
+        "statuscode": statuscode,
+        "digest": digest,
+        "length": length,
+        "archive_url": f"https://web.archive.org/web/{timestamp}/{original}",
+        "raw_url": raw_url(timestamp, original),
+    }
+
+
+def _fetch(
+    url: str,
+    user_agent: str,
+    params: _Params,
+    timeout: float,
+    min_interval: float,
+    stats: _Stats,
+) -> tuple[list[dict[str, str]], int]:
+    """
+    One attempt at a lookup: every page of the answer, as records, and the
+    HTTP status of the last response. A page after the first waits its turn.
+    """
+    payload: dict[str, str] = {}
+    if params["start_timestamp"]:
+        payload["from"] = params["start_timestamp"]
+    if params["end_timestamp"]:
+        payload["to"] = params["end_timestamp"]
+    payload["gzip"] = "false"
+    # `full_url` sends every `filter<n>` as `filter` and `collapse<n>` as `collapse`
+    for i, cdx_filter in enumerate(params["filters"]):
+        payload[f"filter{i}"] = cdx_filter
+    for i, collapse in enumerate(params["collapses"]):
+        payload[f"collapse{i}"] = collapse
+    payload["url"] = url.strip().replace(" ", "%20")
+    payload["showResumeKey"] = "true"
+    payload["limit"] = str(CDX_PAGE_LIMIT)
+
+    records: list[dict[str, str]] = []
+    while True:
+        request_url = full_url(CDX_ENDPOINT, payload)
+        response = _send(request_url, user_agent, timeout)
+        # Any answer, a refusal included, means connections are accepted
+        _refusals.reset()
+        lines, resume_key = _page_lines(_cdx_text(response, url, request_url))
+        for line in lines:
+            record = _record(line)
+            if record is None:
+                raise _response_error(CDXResponseError, response, request_url)
+            records.append(record)
+        if resume_key is None:
+            return records, response.status_code
+        payload["resumeKey"] = resume_key
+        stats.total_waited_s += _pacer.wait(min_interval)
+
+
 def _records(
     url: str,
     user_agent: str,
     params: _Params,
     min_interval: float,
     max_retries: int,
+    timeout: float,
     emit: _Emitter,
     stats: _Stats,
 ) -> list[dict[str, str]]:
     """
-    Run one lookup, retrying refusals, and emit a `request` event per attempt
-    and a `retry` event per retry. `params` come from `_params`, with the end
-    timestamp and filters resolved.
+    Run one lookup, retrying what is worth retrying, and emit a `request`
+    event per attempt and a `retry` event per retry. `params` come from
+    `_params`, with the end timestamp and filters resolved.
     """
+    # Checked once, before the lookup takes a turn or sends anything
+    check_filters(params["filters"])
+    check_collapses(params["collapses"])
     while True:
         stats.attempts += 1
         attempt = stats.attempts
@@ -394,34 +660,34 @@ def _records(
             )
 
         try:
-            cdx = WaybackMachineCDXServerAPI(
-                url=url,
-                user_agent=user_agent,
-                start_timestamp=params["start_timestamp"],
-                end_timestamp=params["end_timestamp"],
-                filters=params["filters"],
-                collapses=params["collapses"] or None,
+            records, http_status = _fetch(
+                url, user_agent, params, timeout, min_interval, stats
             )
-            records = [
-                {
-                    "urlkey": item.urlkey,
-                    "timestamp": item.timestamp,
-                    "original": item.original,
-                    "mimetype": item.mimetype,
-                    "statuscode": item.statuscode,
-                    "digest": item.digest,
-                    "length": item.length,
-                    "archive_url": item.archive_url,
-                    "raw_url": raw_url(item.timestamp, item.original),
-                }
-                for item in cdx.snapshots()
-            ]
         except Exception as e:
-            request(outcome="error", n_records=None, **_error_fields(e))
+            fields = _error_fields(e)
+            outcome = "error"
+            streak = 0
+            if isinstance(e, CDXResponseError):
+                fields["http_status"] = e.status
+            if isinstance(e, CDXRefused):
+                outcome = "refused"
+            elif isinstance(e, RateLimited):
+                outcome = "rate_limited"
+                # Held before the event goes out, so every lookup waits even
+                # when a handler raises
+                _pacer.hold(e.pause)
+            elif _is_refused_connection(e):
+                streak = _refusals.refused()
+            elif isinstance(e, requests.ReadTimeout):
+                # The connection was accepted before the answer stalled
+                _refusals.reset()
+            request(outcome=outcome, n_records=None, **fields)
+            if streak >= REFUSED_STREAK:
+                raise ArchiveUnreachable(streak, e) from e
             # Retries made so far: every attempt but the first
             if attempt - 1 >= max_retries or not _is_retryable(e):
                 raise
-            retry_after = _retry_after(e)
+            retry_after = e.retry_after if isinstance(e, CDXResponseError) else None
             delay = _backoff(attempt - 1) if retry_after is None else retry_after
             # The warning and the event come from one place, so they agree
             logger.warning(
@@ -439,7 +705,11 @@ def _records(
             _pacer.sleep(delay)
             stats.total_waited_s += delay
             continue
-        request(outcome="ok" if records else "empty", n_records=len(records))
+        request(
+            outcome="ok" if records else "empty",
+            n_records=len(records),
+            http_status=http_status,
+        )
         stats.n_snapshots = len(records)
         return records
 
@@ -454,6 +724,7 @@ def get_url_records(
     status: int | None = None,
     min_interval: float = MIN_INTERVAL,
     max_retries: int = MAX_RETRIES,
+    timeout: float = REQUEST_TIMEOUT,
     on_event: EventHandler | None = None,
     log_path: str | os.PathLike[str] | None = None,
     run_id: str | None = None,
@@ -471,17 +742,21 @@ def get_url_records(
         user_agent (str): User agent to use for the request. Defaults to
             `wayback/<version>`.
         filters (list[str] | None): CDX filters, `[!]field:regex` (e.g.
-            `statuscode:200`, `!mimetype:image/.*`), passed to waybackpy.
+            `statuscode:200`, `!mimetype:image/.*`), sent as given.
         collapses (list[str] | None): CDX collapses (e.g. `digest`, or
-            `timestamp:8` for one capture a day), passed to waybackpy.
+            `timestamp:8` for one capture a day), sent as given.
         status (int | None): Shortcut that adds the filter
             `statuscode:<status>`.
-        min_interval (float): Seconds kept since the last lookup this process
-            started, through any of the package's functions, before this one
-            starts. Retries wait too.
-        max_retries (int): Times to retry a lookup that was refused or
-            throttled, after waybackpy's own retries, with exponential backoff
-            and jitter, or the server's `Retry-After` when it sends one.
+        min_interval (float): Seconds kept since the last request this
+            process paced (a lookup through any of the package's functions,
+            or a `wait_turn` call) before this one starts. Retries, and the
+            later pages of a long answer, wait too.
+        max_retries (int): Times to retry a lookup whose connection was
+            refused or timed out, or that was answered 500, 502, 503, or 504,
+            with exponential backoff and jitter, or the server's `Retry-After`
+            when it sends one.
+        timeout (float): Seconds a request may take to connect, and to wait
+            for its next bytes, before it fails with a `requests.Timeout`.
         on_event (Callable[[dict], None] | None): Called with each event the
             lookup emits: a `request` per attempt, a `retry` per retry, and a
             `lookup` as it ends. An exception it raises is not caught.
@@ -494,6 +769,15 @@ def get_url_records(
     Returns:
         list[dict[str, str]]: One dict per snapshot, with the fields in
             `RECORD_COLUMNS`; `[]` when there are none.
+
+    Raises:
+        CDXRefused: The server refused the query (401 or 403). Not retried.
+        RateLimited: The server answered 429. Not retried; every request the
+            package paces is held for the error's `pause` seconds.
+        CDXResponseError: Any other answer that is not CDX data, once its
+            retries run out. The two above are subclasses of it.
+        ArchiveUnreachable: Connections were refused `REFUSED_STREAK` times
+            in a row, across lookups.
     """
     emit = _emitter(on_event, log_path, run_id)
     if end_timestamp is None:
@@ -502,7 +786,9 @@ def get_url_records(
         start_timestamp, end_timestamp, _resolve_filters(filters, status), collapses
     )
     with _lookup_event(emit, "get_url_records", url, user_agent, params) as stats:
-        return _records(url, user_agent, params, min_interval, max_retries, emit, stats)
+        return _records(
+            url, user_agent, params, min_interval, max_retries, timeout, emit, stats
+        )
 
 
 def _snapshots(
@@ -516,6 +802,7 @@ def _snapshots(
     status: int | None,
     min_interval: float,
     max_retries: int,
+    timeout: float,
     emit: _Emitter,
 ) -> pl.DataFrame:
     """`get_url_snapshots` with its emitter resolved, for reuse by the batch."""
@@ -531,7 +818,7 @@ def _snapshots(
             print(f"processing {url}")
             print("extracting items")
         records = _records(
-            url, user_agent, params, min_interval, max_retries, emit, stats
+            url, user_agent, params, min_interval, max_retries, timeout, emit, stats
         )
 
         if verbose:
@@ -562,6 +849,7 @@ def get_url_snapshots(
     status: int | None = None,
     min_interval: float = MIN_INTERVAL,
     max_retries: int = MAX_RETRIES,
+    timeout: float = REQUEST_TIMEOUT,
     on_event: EventHandler | None = None,
     run_id: str | None = None,
 ) -> pl.DataFrame:
@@ -583,13 +871,16 @@ def get_url_snapshots(
             relative to the working directory) when no path is given, and
             raises a `DeprecationWarning`.
         log_path, on_event, run_id: As in `get_url_records`.
-        filters, collapses, status, min_interval, max_retries: As in
-            `get_url_records`.
+        filters, collapses, status, min_interval, max_retries, timeout: As
+            in `get_url_records`.
 
     Returns:
         pl.DataFrame: One row per snapshot, with the columns in
             `SNAPSHOT_COLUMNS`. No snapshots gives zero rows with the same
             columns.
+
+    Raises:
+        As `get_url_records` does.
     """
     emit = _emitter(on_event, log_path, run_id, save_log=save_log)
     return _snapshots(
@@ -603,6 +894,7 @@ def get_url_snapshots(
         status,
         min_interval,
         max_retries,
+        timeout,
         emit,
     )
 
@@ -621,6 +913,7 @@ def get_url_list_snapshots(
     status: int | None = None,
     min_interval: float = MIN_INTERVAL,
     max_retries: int = MAX_RETRIES,
+    timeout: float = REQUEST_TIMEOUT,
     on_event: EventHandler | None = None,
     run_id: str | None = None,
 ) -> None:
@@ -643,10 +936,17 @@ def get_url_list_snapshots(
         log_path, on_event, run_id: As in `get_url_records`. Each URL's
             lookup emits its own events, and the run ends with a `batch`
             event: settings, counts, and per-URL outcomes.
-        filters, collapses, status, min_interval, max_retries: As in
-            `get_url_records`, applied to every URL.
+        filters, collapses, status, min_interval, max_retries, timeout: As
+            in `get_url_records`, applied to every URL.
 
-    A URL with no snapshots gets a header-only CSV.
+    A URL with no snapshots gets a header-only CSV. An error on one URL is
+    printed and the run goes on, except for `ArchiveUnreachable`: the run
+    stops there, emits its `batch` event with `stopped` naming the error, and
+    raises it, since each further URL would be one more refused connection.
+
+    Raises:
+        ArchiveUnreachable: Connections were refused `REFUSED_STREAK` times
+            in a row. URLs after the one it stopped on were not looked up.
     """
     assert output_directory is not None, "output_directory must be specified"
     emit = _emitter(on_event, log_path, run_id, save_log=save_log)
@@ -657,6 +957,7 @@ def get_url_list_snapshots(
 
     started_at = datetime.now().astimezone()
     results: list[dict[str, object]] = []
+    unreachable: ArchiveUnreachable | None = None
     for url in tqdm.tqdm(urls):
         # Create a hash of the URL for the filename
         url_hash = hashlib.md5(url.encode()).hexdigest()
@@ -682,6 +983,7 @@ def get_url_list_snapshots(
                 status,
                 min_interval,
                 max_retries,
+                timeout,
                 emit,
             )
             df.write_csv(output_path)
@@ -705,6 +1007,9 @@ def get_url_list_snapshots(
                     "error": str(e),
                 }
             )
+            if isinstance(e, ArchiveUnreachable):
+                unreachable = e
+                break
         time.sleep(sleep_time)
 
     duration = (datetime.now().astimezone() - started_at).total_seconds()
@@ -725,4 +1030,7 @@ def get_url_list_snapshots(
         n_skipped=statuses.count("skipped"),
         n_errors=statuses.count("error"),
         results=results,
+        **({"stopped": type(unreachable).__name__} if unreachable else {}),
     )
+    if unreachable is not None:
+        raise unreachable

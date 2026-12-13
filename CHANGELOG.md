@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Typed errors for a lookup the CDX server did not answer with CDX data.
+  `CDXResponseError` carries the response's `status`, `content_type`, request `url`,
+  the start of its `body`, and `retry_after`. `CDXRefused` (401 or 403) and
+  `RateLimited` (429) are subclasses of it, and all subclass waybackpy's
+  `WaybackError`
+- `ArchiveUnreachable`, raised when connections are refused three times in a row,
+  counted across lookups, in place of another retry. `get_url_list_snapshots` stops its
+  run on it, emits its `batch` event with `stopped`, and raises it
+- `wayback.wait_turn()`, the lookups' pacer for a caller's own requests to
+  web.archive.org, so lookups and raw-copy fetches keep one gap between them
+- `timeout=` on every lookup function (default 60 seconds). A stalled request now fails
+  with a `requests.Timeout` and is retried
+- `request` events carry `http_status` when the server answered, and two more
+  outcomes: `refused` and `rate_limited`
+- README: what is known of the archive's rate limits, with sources, what throttling
+  looks like, the new errors, and the capture that is listed as 200 and plays back as
+  404
+
+### Changed
+
+- The package makes the CDX request itself. waybackpy is no longer on the request
+  path; its filter and collapse checks, `BlockedSiteError`, and `WaybackError` are
+  still used. The request sent is the same
+- A refusal no longer surfaces as a parse error. A 403 page was read as a CDX line and
+  failed with `ValueError: time data 'HTML' does not match format`; it now raises
+  `CDXRefused`. Any status outside 2xx, an HTML body, or a line that is not a record
+  raises a `CDXResponseError`. A line too short to be a record was skipped and is now
+  an error as well
+- A 429 raises `RateLimited` and is not retried. Every request the package paces is
+  held for the response's `Retry-After`, or 60 seconds without one. A 429 was retried
+  when it arrived as an error, and read as data otherwise
+- The default `min_interval` is 10 seconds, up from 5
+- A 500, 502, 503, or 504 is retried by the package alone, with its backoff, up to
+  `max_retries` times. waybackpy's five quick retries before that are gone, and so is
+  the retry of their `RetryError`
+- Each further page of a long answer waits `min_interval`, as a lookup does
+- Three connection errors in a row now end in `ArchiveUnreachable`, where a lookup with
+  `max_retries` of 3 made a fourth attempt
+
+
 ## [0.3.1] - 2026-11-13
 
 ### Changed

@@ -1,11 +1,11 @@
 ---
 id: 4
 slug: cdx-refusals-and-rate-limits
-status: active
+status: done
 branch: feature/004-cdx-refusals-and-rate-limits
 created: 2026-11-06T23:02:39-08:00
-concluded:
-pr:
+concluded: 2026-12-13T15:38:35-08:00
+pr: https://github.com/gitronald/wayback/pull/26
 ---
 
 # Report CDX refusals and follow the archive's rate limits
@@ -178,22 +178,66 @@ Also check:
   - Base: `dev` at `e4befe8`
   - Worktree: `.worktrees/004-cdx-refusals-and-rate-limits`
   - PR: pending
+- **2026-12-13T15:04:22-08:00** — Implemented decisions 1 to 6. The four questions were answered by the owner on 2026-12-13.
+    - Question 1: the package makes the CDX request (`requests`, a timeout, a status check before parsing). waybackpy is off the request path; its `check_filters`, `check_collapses`, `check_for_blocked_site`, `full_url`, and `WaybackError` are still used. The request URL is the same as waybackpy 3.0.6 builds, compared offline for a plain lookup and one with dates, two filters, two collapses, and a URL with a space and a query
+    - Question 2: a 429 raises `RateLimited` after holding the pacer for `Retry-After`, or 60 s without one. It is not retried
+    - Question 3: `MIN_INTERVAL` is 10 s
+    - Question 4: `save_log` is unchanged, still deprecated
+    - Decided in the work, not in the plan:
+      - `retry_after` is on `CDXResponseError`, not only `RateLimited`, since a 503 can carry the header and its retry uses it. `RateLimited` adds `pause`, the seconds the pacer is held
+      - With waybackpy's request gone, so are its five quick retries of a 500, 502, 503, or 504. The package retries those four itself, with its backoff. `RETRY_STATUSES` was 429 and 503
+      - A timeout is retried. A read timeout does not count toward the refused-connection streak; a connect timeout does, as it is a `requests.ConnectionError`
+      - Any answer from the server ends the streak, a 403 included. Once the streak is reached it stays until an answer comes, so each further lookup makes one attempt and raises `ArchiveUnreachable` at once
+      - `get_url_list_snapshots` stops on `ArchiveUnreachable`, emits its `batch` event with `stopped`, and raises. The plan did not say what the batch does. Going on would send one more refused connection per URL left, which decision 4 is there to avoid. It goes on after a `RateLimited`, behind the pacer's hold
+      - Each further page of a paged answer waits `min_interval`. They were not paced before
+      - A line that is not a record raises `CDXResponseError`. waybackpy skipped a line under 46 characters without a word
+      - A `timeout` argument (default 60 s) on the three lookup functions
+    - README figures checked against their sources on 2026-12-13: 30 a minute shared by search and timemap (EDGI issue #206, PR #208), 600 a minute for playback and the 80% default (`_client.py`), a 429 raised with a 60 s default wait (`_client.py`), and Save Page Now's 15 a minute with its contact address (the archive's notice). The hour's block from the bellingcat issue was not checked and the README calls it unconfirmed
+    - Tests: every case in the plan's list, with a fake in place of the one function that sends the request. 88 pass, coverage 98%
+    - Checks at this commit: ruff format, ruff check, pyrefly (0 errors), pytest
+    - Not verified: no request was sent to web.archive.org. The 403 page, the 429, and the paged answer are stubbed from the plan's findings and waybackpy's paging code, and none was seen live through the new code
+    - Left for the owner: the minor release (step 6)
+- **2026-12-13T15:04:33-08:00** — PR opened: https://github.com/gitronald/wayback/pull/26
+- **2026-12-13T15:04:35-08:00** — Implemented: 3 commits ahead of `dev`.
+- **2026-12-13T15:40:47-08:00** — Full code review of the PR before the close. Five points were raised against the new request path.
+  - Review follow-up, fixed with tests in `handle empty pages, odd dates, and stalls in cdx lookups`: a page with no records but a resume key was read as one bad line and failed the lookup (`_page_lines` now trims only the end, and tells a key from a record); a record whose 14-digit timestamp names no real day failed the lookup (`_record` checks the digits, not the calendar); a read timeout did not end the streak of refused connections, though the connection had been accepted; and filters and collapses were checked after the pacer wait and again on every attempt (now once, before the lookup takes a turn).
+  - Conscious no-op: a `Retry-After` longer than `MAX_RETRY_AFTER` is still cut to 300 s for the pacer hold and for `RateLimited.pause`. The hold blocks the next lookup in this process, so it stays bounded; a caller that is rate limited again gets another `RateLimited`. Also left: every `requests.ConnectionError` counts as refused, and the request payload mirrors waybackpy's on purpose.
+  - Checks: ruff, ruff format, pyrefly (0 errors), pytest 92 passed, 98% coverage. No request was sent to the archive.
 
 ## Handoff
 
-**State (2026-11-06):** draft, nothing implemented.
+**State (2026-12-13):** implemented, reviewed, and closed through its PR.
+Not released.
 
-**Questions:**
+**Questions, answered by the owner on 2026-12-13:**
 
-1. Make the CDX request in the package (`requests`, timeout, status
-   check), wrap waybackpy's `get_response`, or only check the body?
-   Recommended: the package makes the request.
-2. On a 429, after the pause: retry within `max_retries`, or raise
-   `RateLimited` to the caller, as EDGI's library does? Recommended: raise,
-   after holding the pacer, since a caller in a batch is better placed to
-   stop the batch.
-3. Raise `MIN_INTERVAL` from 5 s to 10 s? 5 s is inside the 30-a-minute
-   figure for lookups alone. Refusals came at 5 s once fetches shared the
-   host, and stopped at 10 s.
-4. Remove `save_log` in this release (a breaking change) or leave it
-   deprecated for one more?
+1. The package makes the CDX request itself (`requests`, a timeout, a
+   status check).
+2. A 429 raises `RateLimited` to the caller after holding the pacer; it is
+   not retried.
+3. `MIN_INTERVAL` is 10 s.
+4. `save_log` stays deprecated for one more release.
+
+**Not verified:** no request was sent to the archive in this work, so the
+shapes of a live 403, a live 429, and a live empty page with a resume key
+come from the archive's documents and other clients' code, and the tests
+use made-up responses. The hour-long block after repeated 429s that one
+source reports is not confirmed, and the README says so.
+
+## Retrospective
+
+- Making the request in the package, and not through waybackpy's response
+  helper, is what made the rest possible: a status, a content type, and a
+  `Retry-After` to classify, and one seam (`_send`) for every test.
+- Raising `RateLimited` after holding the pacer, in place of retrying, puts
+  the decision with the caller that knows whether a batch should stop. The
+  hold is what keeps a caller that ignores the error from making it worse.
+- The first version parsed pages and records more strictly than the data
+  allows. The review found an empty page with a resume key and a timestamp
+  that names no real day; both would have failed a whole lookup. Parsing
+  written without a live response needs its edge cases listed up front.
+- The request URL was checked offline against waybackpy's for the same
+  arguments. That was the cheapest way to change the transport without
+  changing what the archive is asked.
+- Every figure in the README about rate limits has a source, and the one
+  that could not be confirmed is labelled as such.
