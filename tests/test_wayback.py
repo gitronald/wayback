@@ -1,4 +1,4 @@
-"""Tests for wayback. No test touches the network: the CDX client is faked."""
+"""Tests for wayback. No test touches the network: the CDX request is faked."""
 
 import csv
 import hashlib
@@ -8,52 +8,88 @@ import sys
 import textwrap
 import threading
 import warnings
-from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlsplit
 
 import polars as pl
 import pytest
 import requests
-from waybackpy.cdx_snapshot import CDXSnapshot
+from waybackpy.exceptions import BlockedSiteError, WaybackError
 
 import wayback
 from wayback import wayback as wb
 
 
-def _snapshot(timestamp: str, original: str = "https://example.com/") -> CDXSnapshot:
-    return CDXSnapshot(
-        {
-            "urlkey": "com,example)/",
-            "timestamp": timestamp,
-            "original": original,
-            "mimetype": "text/html",
-            "statuscode": "200",
-            "digest": "A" * 32,
-            "length": "1234",
-        }
-    )
+def _snapshot(timestamp: str, original: str = "https://example.com/") -> str:
+    """One line of a CDX answer."""
+    return f"com,example)/ {timestamp} {original} text/html 200 {'A' * 32} 1234"
+
+
+def _response(
+    status: int = 200,
+    body: str = "",
+    retry_after: str | None = None,
+    content_type: str = "text/plain",
+) -> requests.Response:
+    """A response as the CDX server would send it."""
+    response = requests.Response()
+    response.status_code = status
+    response._content = body.encode()
+    response.encoding = "utf-8"
+    response.headers["Content-Type"] = content_type
+    if retry_after is not None:
+        response.headers["Retry-After"] = retry_after
+    return response
+
+
+# The page the CDX server sends when it refuses a query
+FORBIDDEN_HTML = """<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 3.2 Final//EN">
+<title>403 Forbidden</title>
+<h1>Forbidden</h1>
+<p>This type of CDX query requires authorization.</p>
+"""
 
 
 class FakeCDX:
-    """Stand-in for WaybackMachineCDXServerAPI that records its arguments."""
+    """Stand-in for the CDX server: records each request and answers it."""
 
-    calls: list[dict[str, object]] = []
-    rows: list[CDXSnapshot] = []
+    calls: list[dict[str, Any]] = []
+    rows: list[str] = []
+    # URLs whose connection is refused, and URLs answered 403
     refuse: set[str] = set()
-    # Raised one per lookup, in order, before any lookup succeeds
-    errors: list[Exception] = []
+    forbid: set[str] = set()
+    # One per request, in order, before any request is answered from `rows`:
+    # an exception is raised, a response is returned
+    errors: list[Exception | requests.Response] = []
 
-    def __init__(self, **kwargs: object) -> None:
-        FakeCDX.calls.append(kwargs)
-        self.url = kwargs["url"]
-
-    def snapshots(self) -> Iterator[CDXSnapshot]:
-        if self.url in FakeCDX.refuse:
+    @staticmethod
+    def send(url: str, user_agent: str, timeout: float) -> requests.Response:
+        query = parse_qsl(urlsplit(url).query)
+        sent = dict(query)
+        FakeCDX.calls.append(
+            {
+                "request_url": url,
+                "url": sent["url"],
+                "user_agent": user_agent,
+                "timeout": timeout,
+                "start_timestamp": sent.get("from"),
+                "end_timestamp": sent.get("to"),
+                "filters": [v for k, v in query if k == "filter"],
+                "collapses": [v for k, v in query if k == "collapse"],
+                "resume_key": sent.get("resumeKey"),
+            }
+        )
+        if sent["url"] in FakeCDX.refuse:
             raise ConnectionError("refused")
+        if sent["url"] in FakeCDX.forbid:
+            return _response(403, FORBIDDEN_HTML, content_type="text/html")
         if FakeCDX.errors:
-            raise FakeCDX.errors.pop(0)
-        yield from FakeCDX.rows
+            answer = FakeCDX.errors.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        return _response(body="\n".join(FakeCDX.rows))
 
 
 class FakeClock:
@@ -73,9 +109,13 @@ class FakeClock:
 
 @pytest.fixture(autouse=True)
 def clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
-    """Give every test a fresh pacer on a fake clock, so nothing really sleeps."""
+    """
+    Give every test a fresh pacer on a fake clock, so nothing really sleeps,
+    and a fresh count of refused connections.
+    """
     fake = FakeClock()
     monkeypatch.setattr(wb, "_pacer", wb._Pacer(clock=fake.time, sleep=fake.sleep))
+    monkeypatch.setattr(wb, "_refusals", wb._Streak())
     return fake
 
 
@@ -84,8 +124,9 @@ def fake_cdx(monkeypatch: pytest.MonkeyPatch) -> type[FakeCDX]:
     FakeCDX.calls = []
     FakeCDX.rows = []
     FakeCDX.refuse = set()
+    FakeCDX.forbid = set()
     FakeCDX.errors = []
-    monkeypatch.setattr(wb, "WaybackMachineCDXServerAPI", FakeCDX)
+    monkeypatch.setattr(wb, "_send", FakeCDX.send)
     return FakeCDX
 
 
@@ -102,6 +143,12 @@ def test_public_api() -> None:
     assert wayback.SNAPSHOT_COLUMNS == wb.SNAPSHOT_COLUMNS
     assert callable(wayback.get_url_records)
     assert callable(wayback.raw_url)
+    assert callable(wayback.wait_turn)
+    for error in (wayback.CDXRefused, wayback.RateLimited):
+        assert issubclass(error, wayback.CDXResponseError)
+    for error in (wayback.CDXResponseError, wayback.ArchiveUnreachable):
+        assert issubclass(error, WaybackError)
+    assert set(wayback.__all__) <= set(dir(wayback))
 
 
 # Run log and events
@@ -226,6 +273,7 @@ def test_request_event(fake_cdx) -> None:
     assert isinstance(request["duration_ms"], int) and request["duration_ms"] >= 0
     assert request["outcome"] == "ok"
     assert request["n_records"] == 2
+    assert request["http_status"] == 200
     assert request["start_timestamp"] == "20200101"
     assert request["end_timestamp"] == "20211231"
     assert request["filters"] == [] and request["collapses"] == []
@@ -243,6 +291,7 @@ def test_errors_are_logged_and_raised(fake_cdx) -> None:
         assert event["error_type"] == "ValueError"
     assert events[0]["outcome"] == "error"
     assert events[0]["n_records"] is None
+    assert "http_status" not in events[0]  # there was no response
     assert events[1]["outcome"] == "error"
 
 
@@ -387,7 +436,7 @@ def test_batch_writes_header_only_csv_for_empty(tmp_path, fake_cdx) -> None:
 
 def test_batch_records_saved_and_error(tmp_path, fake_cdx) -> None:
     fake_cdx.rows = [_snapshot("20200101000000")]
-    fake_cdx.refuse = {"b.example"}
+    fake_cdx.forbid = {"b.example"}
     log_path = tmp_path / "runs.jsonl"
     wayback.get_url_list_snapshots(
         ["a.example", "b.example"],
@@ -427,7 +476,7 @@ def test_filters_collapses_and_status_reach_cdx(fake_cdx) -> None:
 def test_no_filters_by_default(fake_cdx) -> None:
     wayback.get_url_records("example.com", min_interval=0)
     assert fake_cdx.calls[0]["filters"] == []
-    assert fake_cdx.calls[0]["collapses"] is None
+    assert fake_cdx.calls[0]["collapses"] == []
 
 
 def test_batch_passes_filters(tmp_path, fake_cdx) -> None:
@@ -486,17 +535,18 @@ def test_records_import_without_polars() -> None:
         import sys
         sys.modules["polars"] = None  # any import of polars now fails
 
+        import requests
+
         import wayback
         from wayback import wayback as wb
 
-        class Fake:
-            def __init__(self, **kwargs):
-                pass
+        def send(url, user_agent, timeout):
+            response = requests.Response()
+            response.status_code = 200
+            response._content = b""
+            return response
 
-            def snapshots(self):
-                return iter([])
-
-        wb.WaybackMachineCDXServerAPI = Fake
+        wb._send = send
         assert wayback.get_url_records("example.com", min_interval=0) == []
         try:
             wayback.get_url_snapshots("example.com", verbose=False)
@@ -541,14 +591,6 @@ def flaky(monkeypatch: pytest.MonkeyPatch, fake_cdx: type[FakeCDX]) -> type[Fake
     return fake_cdx
 
 
-def _http_error(status: int, retry_after: str | None = None) -> requests.HTTPError:
-    response = requests.Response()
-    response.status_code = status
-    if retry_after is not None:
-        response.headers["Retry-After"] = retry_after
-    return requests.HTTPError(response=response)
-
-
 def test_refused_then_success_retries_once(clock, flaky, caplog) -> None:
     flaky.errors = [requests.ConnectionError("[Errno 111] Connection refused")]
     records = wayback.get_url_records("example.com", min_interval=0)
@@ -559,34 +601,45 @@ def test_refused_then_success_retries_once(clock, flaky, caplog) -> None:
 
 
 def test_retries_give_up_after_max_retries(clock, flaky) -> None:
-    flaky.errors = [requests.ConnectionError("refused") for _ in range(3)]
-    with pytest.raises(requests.ConnectionError):
+    flaky.errors = [requests.ReadTimeout("timed out") for _ in range(3)]
+    with pytest.raises(requests.ReadTimeout):
         wayback.get_url_records("example.com", min_interval=0, max_retries=2)
     assert len(flaky.calls) == 3
     assert clock.sleeps == [wb.BACKOFF_SECONDS, wb.BACKOFF_SECONDS * 2]
 
 
 def test_retry_after_is_honored(clock, flaky) -> None:
-    flaky.errors = [_http_error(429, retry_after="42")]
+    flaky.errors = [_response(503, retry_after="42")]
     wayback.get_url_records("example.com", min_interval=0)
     assert clock.sleeps == [42.0]
 
 
 def test_retry_after_http_date(clock, flaky) -> None:
-    flaky.errors = [_http_error(503, retry_after="Wed, 21 Oct 2015 07:28:00 GMT")]
+    flaky.errors = [_response(503, retry_after="Wed, 21 Oct 2015 07:28:00 GMT")]
     wayback.get_url_records("example.com", min_interval=0)
     assert clock.sleeps == [0.0]  # a date in the past means retry now
 
 
-def test_exhausted_waybackpy_retries_are_retried(clock, flaky) -> None:
-    flaky.errors = [requests.exceptions.RetryError("too many 503 error responses")]
+@pytest.mark.parametrize("status", sorted(wb.RETRY_STATUSES))
+def test_server_error_then_success_retries_once(clock, flaky, status) -> None:
+    flaky.errors = [_response(status, "<html>try later</html>")]
     assert len(wayback.get_url_records("example.com", min_interval=0)) == 1
+    assert len(flaky.calls) == 2
+    assert clock.sleeps == [wb.BACKOFF_SECONDS]
+
+
+def test_server_errors_give_up_with_a_response_error(clock, flaky) -> None:
+    flaky.errors = [_response(503) for _ in range(2)]
+    with pytest.raises(wayback.CDXResponseError) as info:
+        wayback.get_url_records("example.com", min_interval=0, max_retries=1)
+    assert info.value.status == 503
+    assert not isinstance(info.value, wayback.CDXRefused | wayback.RateLimited)
     assert len(flaky.calls) == 2
 
 
 @pytest.mark.parametrize("retry_after", ["86400", "Fri, 01 Jan 9999 00:00:00 GMT"])
 def test_long_retry_after_is_capped(clock, flaky, retry_after) -> None:
-    flaky.errors = [_http_error(429, retry_after=retry_after)]
+    flaky.errors = [_response(503, retry_after=retry_after)]
     wayback.get_url_records("example.com", min_interval=0)
     assert clock.sleeps == [wb.MAX_RETRY_AFTER]
 
@@ -595,16 +648,24 @@ def test_long_retry_after_is_capped(clock, flaky, retry_after) -> None:
 def test_unparseable_retry_after_falls_back_to_backoff(
     clock, flaky, retry_after
 ) -> None:
-    flaky.errors = [_http_error(429, retry_after=retry_after)]
+    flaky.errors = [_response(503, retry_after=retry_after)]
     wayback.get_url_records("example.com", min_interval=0)
     assert clock.sleeps == [wb.BACKOFF_SECONDS]
 
 
-@pytest.mark.parametrize("error", [ValueError("bad filter"), _http_error(404)])
-def test_other_errors_are_not_retried(clock, flaky, error) -> None:
-    flaky.errors = [error]
-    with pytest.raises(type(error)):
+def test_other_errors_are_not_retried(clock, flaky) -> None:
+    flaky.errors = [ValueError("bad filter")]
+    with pytest.raises(ValueError):
         wayback.get_url_records("example.com", min_interval=0)
+    assert len(flaky.calls) == 1
+    assert clock.sleeps == []
+
+
+def test_not_found_is_a_response_error_and_not_retried(clock, flaky) -> None:
+    flaky.errors = [_response(404, "not here")]
+    with pytest.raises(wayback.CDXResponseError) as info:
+        wayback.get_url_records("example.com", min_interval=0)
+    assert info.value.status == 404
     assert len(flaky.calls) == 1
     assert clock.sleeps == []
 
@@ -622,6 +683,7 @@ def test_retry_events(clock, flaky, caplog) -> None:
     assert retry["retry_after"] is None
     assert retry["error"] == "[Errno 111] Connection refused"
     assert second["outcome"] == "ok" and second["attempt"] == 2
+    assert "http_status" not in first and second["http_status"] == 200
     assert lookup["attempts"] == 2
     assert lookup["total_waited_s"] == wb.BACKOFF_SECONDS
     # The warning says the same as the event
@@ -629,18 +691,19 @@ def test_retry_events(clock, flaky, caplog) -> None:
 
 
 def test_retry_event_carries_retry_after(clock, flaky) -> None:
-    flaky.errors = [_http_error(429, retry_after="42")]
+    flaky.errors = [_response(503, retry_after="42")]
     events: list[dict[str, object]] = []
     wayback.get_url_records("example.com", min_interval=0, on_event=events.append)
-    retry = events[1]
+    first, retry = events[0], events[1]
+    assert first["outcome"] == "error" and first["http_status"] == 503
     assert retry["retry_after"] == 42.0 and retry["delay_s"] == 42.0
-    assert retry["error_type"] == "HTTPError"
+    assert retry["error_type"] == "CDXResponseError"
 
 
 def test_final_failure_events(clock, flaky) -> None:
-    flaky.errors = [requests.ConnectionError("refused") for _ in range(3)]
+    flaky.errors = [requests.ReadTimeout("refused") for _ in range(3)]
     events: list[dict[str, object]] = []
-    with pytest.raises(requests.ConnectionError):
+    with pytest.raises(requests.ReadTimeout):
         wayback.get_url_records(
             "example.com", min_interval=0, max_retries=2, on_event=events.append
         )
@@ -756,3 +819,336 @@ def test_batch_event_params(tmp_path, fake_cdx) -> None:
     lookup, batch = events[-2], events[-1]
     keys = ("start_timestamp", "end_timestamp", "filters", "collapses")
     assert {k: batch[k] for k in keys} == {k: lookup[k] for k in keys}
+
+
+# The request the package makes
+
+
+def test_request_url_and_headers(fake_cdx) -> None:
+    wayback.get_url_records(
+        "example.com", "20200101", "20201231", status=200, collapses=["digest"]
+    )
+    (call,) = fake_cdx.calls
+    assert call["request_url"] == (
+        "https://web.archive.org/cdx/search/cdx?from=20200101&to=20201231"
+        "&gzip=false&filter=statuscode%3A200&collapse=digest&url=example.com"
+        "&showResumeKey=true&limit=25000"
+    )
+    assert call["timeout"] == wb.REQUEST_TIMEOUT
+
+
+def test_timeout_reaches_the_request(tmp_path, fake_cdx) -> None:
+    wayback.get_url_records("example.com", timeout=7)
+    wayback.get_url_snapshots("example.com", verbose=False, timeout=8)
+    wayback.get_url_list_snapshots(
+        ["example.com"], output_directory=str(tmp_path), sleep_time=0, timeout=9
+    )
+    assert [c["timeout"] for c in fake_cdx.calls] == [7, 8, 9]
+
+
+def test_send_passes_the_user_agent_and_timeout(monkeypatch) -> None:
+    seen: dict[str, object] = {}
+
+    def get(url: str, **kwargs: object) -> requests.Response:
+        seen.update(kwargs, url=url)
+        return _response()
+
+    monkeypatch.setattr(wb.requests, "get", get)
+    wb._send("https://web.archive.org/cdx/search/cdx?url=a", "ua/1", 12.5)
+    assert seen == {
+        "url": "https://web.archive.org/cdx/search/cdx?url=a",
+        "headers": {"User-Agent": "ua/1"},
+        "timeout": 12.5,
+    }
+
+
+def test_stalled_request_times_out_and_is_retried(clock, flaky) -> None:
+    flaky.errors = [requests.ReadTimeout("read timed out")]
+    events: list[dict[str, object]] = []
+    records = wayback.get_url_records(
+        "example.com", min_interval=0, on_event=events.append
+    )
+    assert len(records) == 1
+    assert events[0]["error_type"] == "ReadTimeout"
+    assert clock.sleeps == [wb.BACKOFF_SECONDS]
+
+
+def test_invalid_filter_sends_no_request(clock, fake_cdx) -> None:
+    with pytest.raises(WaybackError, match="cdx filter syntax"):
+        wayback.get_url_records("example.com", filters=["nonsense"])
+    assert fake_cdx.calls == []
+
+
+def test_paged_answer_follows_the_resume_key(clock, fake_cdx) -> None:
+    first = [_snapshot("20200101000000"), _snapshot("20200102000000")]
+    fake_cdx.errors = [
+        _response(body="\n".join(first) + "\n\ncom%2Cexample%29%2F+20200103\n"),
+        _response(body=_snapshot("20200103000000") + "\n"),
+    ]
+    events: list[dict[str, object]] = []
+    records = wayback.get_url_records(
+        "example.com", min_interval=5, on_event=events.append
+    )
+    assert [r["timestamp"] for r in records] == [
+        "20200101000000",
+        "20200102000000",
+        "20200103000000",
+    ]
+    assert [c["resume_key"] for c in fake_cdx.calls] == [
+        None,
+        "com%2Cexample%29%2F+20200103",
+    ]
+    # The second page waits its turn, and the lookup is still one request event
+    assert clock.sleeps == [5]
+    assert _kinds(events) == ["request", "lookup"]
+    assert events[0]["n_records"] == 3
+    assert events[1]["total_waited_s"] == 5
+
+
+def test_blank_lines_are_not_records(fake_cdx) -> None:
+    fake_cdx.errors = [_response(body="\n" + _snapshot("20200101000000") + "\n\n")]
+    assert len(wayback.get_url_records("example.com")) == 1
+
+
+# Refusals and answers that are not CDX data
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_refusal_raises_cdx_refused(clock, flaky, status) -> None:
+    flaky.errors = [_response(status, FORBIDDEN_HTML, content_type="text/html")]
+    events: list[dict[str, object]] = []
+    with pytest.raises(wayback.CDXRefused) as info:
+        wayback.get_url_records("example.com", min_interval=0, on_event=events.append)
+    error = info.value
+    assert error.status == status
+    assert error.content_type == "text/html"
+    assert error.url == flaky.calls[0]["request_url"]
+    assert "This type of CDX query requires authorization." in error.body
+    assert error.retry_after is None
+    assert f"was refused: HTTP {status} (text/html)" in str(error)
+    assert "requires authorization" in str(error)
+    # Not retried, and reported as a refusal
+    assert len(flaky.calls) == 1 and clock.sleeps == []
+    assert _kinds(events) == ["request", "lookup"]
+    request, lookup = events
+    assert request["outcome"] == "refused"
+    assert request["http_status"] == status
+    assert request["error_type"] == "CDXRefused"
+    assert lookup["outcome"] == "error" and lookup["error_type"] == "CDXRefused"
+
+
+def test_refusal_is_a_wayback_error(flaky) -> None:
+    flaky.errors = [_response(403, FORBIDDEN_HTML)]
+    with pytest.raises(WaybackError):
+        wayback.get_url_records("example.com")
+
+
+def test_html_with_a_2xx_status_is_a_response_error(clock, flaky) -> None:
+    flaky.errors = [_response(200, "\n<html>maintenance</html>", "text/html")]
+    with pytest.raises(wayback.CDXResponseError) as info:
+        wayback.get_url_records("example.com", min_interval=0)
+    assert info.value.status == 200
+    assert not isinstance(info.value, wayback.CDXRefused)
+    assert len(flaky.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "a b c d e f g",  # seven fields, as a CDX line has, and no timestamp
+        "com,example)/ 20200101000000 https://example.com/ text/html 200",
+        _snapshot("20200101000000") + "\nnot a record",
+    ],
+)
+def test_text_that_is_not_cdx_is_a_response_error(flaky, body) -> None:
+    flaky.errors = [_response(200, body)]
+    with pytest.raises(wayback.CDXResponseError) as info:
+        wayback.get_url_records("example.com")
+    assert info.value.status == 200
+
+
+def test_error_keeps_an_excerpt_of_the_body(flaky) -> None:
+    flaky.errors = [_response(404, "x" * 1000)]
+    with pytest.raises(wayback.CDXResponseError) as info:
+        wayback.get_url_records("example.com")
+    assert info.value.body == "x" * wb.BODY_EXCERPT
+
+
+def test_blocked_site_error_is_kept(flaky) -> None:
+    body = (
+        "org.archive.util.io.RuntimeIOException: "
+        "org.archive.wayback.exception.AdministrativeAccessControlException: "
+        "Blocked Site Error"
+    )
+    flaky.errors = [_response(403, body)]
+    with pytest.raises(BlockedSiteError, match="example.com is excluded"):
+        wayback.get_url_records("example.com")
+
+
+# Rate limits
+
+
+def test_rate_limited_raises_and_holds_every_lookup(clock, flaky) -> None:
+    flaky.errors = [_response(429, "slow down", retry_after="42")]
+    events: list[dict[str, object]] = []
+    with pytest.raises(wayback.RateLimited) as info:
+        wayback.get_url_records("example.com", min_interval=0, on_event=events.append)
+    error = info.value
+    assert error.status == 429
+    assert error.retry_after == 42.0 and error.pause == 42.0
+    assert "was rate limited: HTTP 429" in str(error)
+    # Not retried: the one request, and no sleep yet
+    assert len(flaky.calls) == 1 and clock.sleeps == []
+    assert _kinds(events) == ["request", "lookup"]
+    assert events[0]["outcome"] == "rate_limited"
+    assert events[0]["http_status"] == 429
+    assert events[0]["error_type"] == "RateLimited"
+    # A lookup started meanwhile waits the pause out
+    waited: list[dict[str, object]] = []
+    wayback.get_url_snapshots(
+        "example.org", verbose=False, min_interval=0, on_event=waited.append
+    )
+    assert clock.sleeps == [42.0]
+    assert waited[0]["waited_s"] == 42.0
+
+
+def test_rate_limited_without_retry_after_holds_the_default(clock, flaky) -> None:
+    flaky.errors = [_response(429)]
+    with pytest.raises(wayback.RateLimited) as info:
+        wayback.get_url_records("example.com")
+    assert info.value.retry_after is None
+    assert info.value.pause == wb.RATE_LIMIT_PAUSE
+    clock.now += 20
+    wayback.get_url_records("example.com")
+    assert clock.sleeps == [wb.RATE_LIMIT_PAUSE - 20]
+
+
+def test_rate_limit_pause_is_held_when_a_handler_raises(clock, flaky) -> None:
+    flaky.errors = [_response(429, retry_after="30")]
+
+    def handler(event: dict[str, object]) -> None:
+        raise OSError("disk full")
+
+    with pytest.raises(OSError):
+        wayback.get_url_records("example.com", min_interval=0, on_event=handler)
+    assert wayback.wait_turn(0) == 30.0
+
+
+def test_a_passed_pause_holds_nothing(clock, flaky) -> None:
+    flaky.errors = [_response(429, retry_after="30")]
+    with pytest.raises(wayback.RateLimited):
+        wayback.get_url_records("example.com", min_interval=0)
+    clock.now += 31
+    wayback.get_url_records("example.com", min_interval=0)
+    assert clock.sleeps == []
+
+
+def test_batch_goes_on_after_a_rate_limit(tmp_path, clock, flaky) -> None:
+    flaky.errors = [_response(429)]
+    events: list[dict[str, Any]] = []
+    wayback.get_url_list_snapshots(
+        ["a.example", "b.example"],
+        output_directory=str(tmp_path),
+        sleep_time=0,
+        min_interval=0,
+        on_event=events.append,
+    )
+    batch = events[-1]
+    assert [r["status"] for r in batch["results"]] == ["error", "saved"]
+    assert "stopped" not in batch
+    assert clock.sleeps == [wb.RATE_LIMIT_PAUSE]
+
+
+# The shared pacer
+
+
+def test_wait_turn_shares_the_gap_with_lookups(clock, fake_cdx) -> None:
+    wayback.get_url_records("example.com", min_interval=10)
+    clock.now += 3
+    assert wayback.wait_turn(10) == pytest.approx(7)
+    wayback.get_url_records("example.com", min_interval=10)
+    assert clock.sleeps == [pytest.approx(7), pytest.approx(10)]
+
+
+def test_wait_turn_defaults_to_min_interval(clock) -> None:
+    assert wayback.wait_turn() == 0  # the first request does not wait
+    assert wayback.wait_turn() == wb.MIN_INTERVAL
+    assert wb.MIN_INTERVAL == 10
+
+
+# Refused connections in a row
+
+
+def test_refused_streak_raises_archive_unreachable(clock, flaky) -> None:
+    flaky.errors = [requests.ConnectionError("refused") for _ in range(4)]
+    events: list[dict[str, object]] = []
+    with pytest.raises(wayback.ArchiveUnreachable) as info:
+        wayback.get_url_records("example.com", min_interval=0, on_event=events.append)
+    assert info.value.streak == wb.REFUSED_STREAK == 3
+    assert isinstance(info.value.__cause__, requests.ConnectionError)
+    assert "3 connections to the archive refused in a row" in str(info.value)
+    # The third refusal ends it: two backoffs, and no fourth attempt
+    assert len(flaky.calls) == 3
+    assert clock.sleeps == [wb.BACKOFF_SECONDS, wb.BACKOFF_SECONDS * 2]
+    assert _kinds(events) == [
+        "request",
+        "retry",
+        "request",
+        "retry",
+        "request",
+        "lookup",
+    ]
+    assert events[4]["error_type"] == "ConnectionError"
+    assert events[5]["error_type"] == "ArchiveUnreachable"
+
+
+def test_refused_streak_spans_lookups(clock, flaky) -> None:
+    flaky.errors = [requests.ConnectionError("refused") for _ in range(4)]
+    for _ in range(2):
+        with pytest.raises(requests.ConnectionError):
+            wayback.get_url_records("example.com", min_interval=0, max_retries=0)
+    with pytest.raises(wayback.ArchiveUnreachable):
+        wayback.get_url_records("example.com", min_interval=0, max_retries=0)
+    # Still unreachable: the next refusal raises at once, with no backoff
+    with pytest.raises(wayback.ArchiveUnreachable) as info:
+        wayback.get_url_records("example.com", min_interval=0)
+    assert info.value.streak == 4
+    assert clock.sleeps == []
+
+
+@pytest.mark.parametrize("answer", [_response(403, FORBIDDEN_HTML), None])
+def test_any_answer_ends_the_refused_streak(clock, flaky, answer) -> None:
+    refused = [requests.ConnectionError("refused") for _ in range(2)]
+    flaky.errors = [*refused, *([answer] if answer else [])]
+    try:
+        wayback.get_url_records("example.com", min_interval=0)
+    except wayback.CDXRefused:
+        pass
+    # Two more refusals are a new streak of two, not a fourth and fifth
+    flaky.errors = [requests.ConnectionError("refused") for _ in range(2)]
+    assert len(wayback.get_url_records("example.com", min_interval=0)) == 1
+
+
+def test_timeouts_do_not_count_as_refused(clock, flaky) -> None:
+    flaky.errors = [requests.ReadTimeout("timed out") for _ in range(3)]
+    assert len(wayback.get_url_records("example.com", min_interval=0)) == 1
+    assert len(flaky.calls) == 4
+
+
+def test_batch_stops_when_the_archive_is_unreachable(tmp_path, clock, flaky) -> None:
+    flaky.refuse = {"b.example"}
+    events: list[dict[str, Any]] = []
+    with pytest.raises(wayback.ArchiveUnreachable):
+        wayback.get_url_list_snapshots(
+            ["a.example", "b.example", "c.example"],
+            output_directory=str(tmp_path),
+            sleep_time=0,
+            min_interval=0,
+            on_event=events.append,
+        )
+    batch = events[-1]
+    assert batch["event"] == "batch"
+    assert batch["stopped"] == "ArchiveUnreachable"
+    assert batch["n_urls"] == 3
+    assert [r["status"] for r in batch["results"]] == ["saved", "error"]
+    assert "c.example" not in {c["url"] for c in flaky.calls}

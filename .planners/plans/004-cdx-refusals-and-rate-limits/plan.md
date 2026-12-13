@@ -178,6 +178,25 @@ Also check:
   - Base: `dev` at `e4befe8`
   - Worktree: `.worktrees/004-cdx-refusals-and-rate-limits`
   - PR: pending
+- **2026-12-13T15:04:22-08:00** — Implemented decisions 1 to 6. The four questions were answered by the owner on 2026-12-13.
+    - Question 1: the package makes the CDX request (`requests`, a timeout, a status check before parsing). waybackpy is off the request path; its `check_filters`, `check_collapses`, `check_for_blocked_site`, `full_url`, and `WaybackError` are still used. The request URL is the same as waybackpy 3.0.6 builds, compared offline for a plain lookup and one with dates, two filters, two collapses, and a URL with a space and a query
+    - Question 2: a 429 raises `RateLimited` after holding the pacer for `Retry-After`, or 60 s without one. It is not retried
+    - Question 3: `MIN_INTERVAL` is 10 s
+    - Question 4: `save_log` is unchanged, still deprecated
+    - Decided in the work, not in the plan:
+      - `retry_after` is on `CDXResponseError`, not only `RateLimited`, since a 503 can carry the header and its retry uses it. `RateLimited` adds `pause`, the seconds the pacer is held
+      - With waybackpy's request gone, so are its five quick retries of a 500, 502, 503, or 504. The package retries those four itself, with its backoff. `RETRY_STATUSES` was 429 and 503
+      - A timeout is retried. A read timeout does not count toward the refused-connection streak; a connect timeout does, as it is a `requests.ConnectionError`
+      - Any answer from the server ends the streak, a 403 included. Once the streak is reached it stays until an answer comes, so each further lookup makes one attempt and raises `ArchiveUnreachable` at once
+      - `get_url_list_snapshots` stops on `ArchiveUnreachable`, emits its `batch` event with `stopped`, and raises. The plan did not say what the batch does. Going on would send one more refused connection per URL left, which decision 4 is there to avoid. It goes on after a `RateLimited`, behind the pacer's hold
+      - Each further page of a paged answer waits `min_interval`. They were not paced before
+      - A line that is not a record raises `CDXResponseError`. waybackpy skipped a line under 46 characters without a word
+      - A `timeout` argument (default 60 s) on the three lookup functions
+    - README figures checked against their sources on 2026-12-13: 30 a minute shared by search and timemap (EDGI issue #206, PR #208), 600 a minute for playback and the 80% default (`_client.py`), a 429 raised with a 60 s default wait (`_client.py`), and Save Page Now's 15 a minute with its contact address (the archive's notice). The hour's block from the bellingcat issue was not checked and the README calls it unconfirmed
+    - Tests: every case in the plan's list, with a fake in place of the one function that sends the request. 88 pass, coverage 98%
+    - Checks at this commit: ruff format, ruff check, pyrefly (0 errors), pytest
+    - Not verified: no request was sent to web.archive.org. The 403 page, the 429, and the paged answer are stubbed from the plan's findings and waybackpy's paging code, and none was seen live through the new code
+    - Left for the owner: the minor release (step 6)
 
 ## Handoff
 
