@@ -206,19 +206,38 @@ Also check:
 
 ## Handoff
 
-**State (2026-11-06):** draft, nothing implemented.
+**State (2026-12-13):** implemented, reviewed, and closed through its PR.
+Not released.
 
-**Questions:**
+**Questions, answered by the owner on 2026-12-13:**
 
-1. Make the CDX request in the package (`requests`, timeout, status
-   check), wrap waybackpy's `get_response`, or only check the body?
-   Recommended: the package makes the request.
-2. On a 429, after the pause: retry within `max_retries`, or raise
-   `RateLimited` to the caller, as EDGI's library does? Recommended: raise,
-   after holding the pacer, since a caller in a batch is better placed to
-   stop the batch.
-3. Raise `MIN_INTERVAL` from 5 s to 10 s? 5 s is inside the 30-a-minute
-   figure for lookups alone. Refusals came at 5 s once fetches shared the
-   host, and stopped at 10 s.
-4. Remove `save_log` in this release (a breaking change) or leave it
-   deprecated for one more?
+1. The package makes the CDX request itself (`requests`, a timeout, a
+   status check).
+2. A 429 raises `RateLimited` to the caller after holding the pacer; it is
+   not retried.
+3. `MIN_INTERVAL` is 10 s.
+4. `save_log` stays deprecated for one more release.
+
+**Not verified:** no request was sent to the archive in this work, so the
+shapes of a live 403, a live 429, and a live empty page with a resume key
+come from the archive's documents and other clients' code, and the tests
+use made-up responses. The hour-long block after repeated 429s that one
+source reports is not confirmed, and the README says so.
+
+## Retrospective
+
+- Making the request in the package, and not through waybackpy's response
+  helper, is what made the rest possible: a status, a content type, and a
+  `Retry-After` to classify, and one seam (`_send`) for every test.
+- Raising `RateLimited` after holding the pacer, in place of retrying, puts
+  the decision with the caller that knows whether a batch should stop. The
+  hold is what keeps a caller that ignores the error from making it worse.
+- The first version parsed pages and records more strictly than the data
+  allows. The review found an empty page with a resume key and a timestamp
+  that names no real day; both would have failed a whole lookup. Parsing
+  written without a live response needs its edge cases listed up front.
+- The request URL was checked offline against waybackpy's for the same
+  arguments. That was the cheapest way to change the transport without
+  changing what the archive is asked.
+- Every figure in the README about rate limits has a source, and the one
+  that could not be confirmed is labelled as such.
