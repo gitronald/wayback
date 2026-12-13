@@ -199,6 +199,10 @@ Also check:
     - Left for the owner: the minor release (step 6)
 - **2026-12-13T15:04:33-08:00** — PR opened: https://github.com/gitronald/wayback/pull/26
 - **2026-12-13T15:04:35-08:00** — Implemented: 3 commits ahead of `dev`.
+- **2026-12-13T15:40:47-08:00** — Full code review of the PR before the close. Five points were raised against the new request path.
+  - Review follow-up, fixed with tests in `handle empty pages, odd dates, and stalls in cdx lookups`: a page with no records but a resume key was read as one bad line and failed the lookup (`_page_lines` now trims only the end, and tells a key from a record); a record whose 14-digit timestamp names no real day failed the lookup (`_record` checks the digits, not the calendar); a read timeout did not end the streak of refused connections, though the connection had been accepted; and filters and collapses were checked after the pacer wait and again on every attempt (now once, before the lookup takes a turn).
+  - Conscious no-op: a `Retry-After` longer than `MAX_RETRY_AFTER` is still cut to 300 s for the pacer hold and for `RateLimited.pause`. The hold blocks the next lookup in this process, so it stays bounded; a caller that is rate limited again gets another `RateLimited`. Also left: every `requests.ConnectionError` counts as refused, and the request payload mirrors waybackpy's on purpose.
+  - Checks: ruff, ruff format, pyrefly (0 errors), pytest 92 passed, 98% coverage. No request was sent to the archive.
 
 ## Handoff
 
