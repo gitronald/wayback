@@ -1086,7 +1086,9 @@ def test_refused_streak_raises_archive_unreachable(clock, flaky) -> None:
         wayback.get_url_records("example.com", min_interval=0, on_event=events.append)
     assert info.value.streak == wb.REFUSED_STREAK == 3
     assert isinstance(info.value.__cause__, requests.ConnectionError)
-    assert "3 connections to the archive refused in a row" in str(info.value)
+    assert "3 connections to the archive refused or timed out in a row" in str(
+        info.value
+    )
     # The third refusal ends it: two backoffs, and no fourth attempt
     assert len(flaky.calls) == 3
     assert clock.sleeps == [wb.BACKOFF_SECONDS, wb.BACKOFF_SECONDS * 2]
@@ -1129,10 +1131,19 @@ def test_any_answer_ends_the_refused_streak(clock, flaky, answer) -> None:
     assert len(wayback.get_url_records("example.com", min_interval=0)) == 1
 
 
-def test_timeouts_do_not_count_as_refused(clock, flaky) -> None:
+def test_read_timeouts_do_not_count_as_refused(clock, flaky) -> None:
     flaky.errors = [requests.ReadTimeout("timed out") for _ in range(3)]
     assert len(wayback.get_url_records("example.com", min_interval=0)) == 1
     assert len(flaky.calls) == 4
+
+
+def test_connect_timeouts_count_as_refused(clock, flaky) -> None:
+    # A connection that timed out before it opened was not accepted either
+    flaky.errors = [requests.ConnectTimeout("timed out") for _ in range(3)]
+    with pytest.raises(wayback.ArchiveUnreachable) as info:
+        wayback.get_url_records("example.com", min_interval=0)
+    assert info.value.streak == 3
+    assert len(flaky.calls) == 3
 
 
 def test_batch_stops_when_the_archive_is_unreachable(tmp_path, clock, flaky) -> None:

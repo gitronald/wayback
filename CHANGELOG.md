@@ -16,9 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the start of its `body`, and `retry_after`. `CDXRefused` (401 or 403) and
   `RateLimited` (429) are subclasses of it, and all subclass waybackpy's
   `WaybackError`
-- `ArchiveUnreachable`, raised when connections are refused three times in a row,
-  counted across lookups, in place of another retry. `get_url_list_snapshots` stops its
-  run on it, emits its `batch` event with `stopped`, and raises it
+- `ArchiveUnreachable`, raised when connections are refused, or time out before they
+  open, three times in a row, counted across lookups, in place of another retry.
+  `get_url_list_snapshots` stops its run on it, emits its `batch` event with
+  `stopped`, and raises it
 - `wayback.wait_turn()`, the lookups' pacer for a caller's own requests to
   web.archive.org, so lookups and raw-copy fetches keep one gap between them
 - `timeout=` on every lookup function (default 60 seconds). A stalled request now fails

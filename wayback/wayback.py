@@ -64,7 +64,8 @@ MAX_RETRY_AFTER = 300.0
 RETRY_STATUSES = frozenset({500, 502, 503, 504})
 # Seconds every lookup is held after a 429 that names no `Retry-After`
 RATE_LIMIT_PAUSE = 60.0
-# Refused connections in a row, across lookups, that raise `ArchiveUnreachable`
+# Connections in a row, across lookups, that were refused or timed out before
+# `ArchiveUnreachable` is raised
 REFUSED_STREAK = 3
 # Characters of a response body an error keeps
 BODY_EXCERPT = 300
@@ -167,19 +168,19 @@ class RateLimited(CDXResponseError):
 
 class ArchiveUnreachable(WaybackError):
     """
-    Connections to the archive were refused `REFUSED_STREAK` times in a row,
-    across lookups. Raised in place of another retry: the archive throttles by
-    refusing connections, and a block can outlast a backoff. Stop, and wait
-    before trying again.
+    Connections to the archive were refused, or timed out before they opened,
+    `REFUSED_STREAK` times in a row, across lookups. Raised in place of another
+    retry: the archive throttles by refusing connections, and a block can
+    outlast a backoff. Stop, and wait before trying again.
 
     Attributes:
-        streak (int): Refused connections in a row so far.
+        streak (int): Connections refused or timed out in a row so far.
     """
 
     def __init__(self, streak: int, error: Exception) -> None:
         self.streak = streak
         super().__init__(
-            f"{streak} connections to the archive refused in a row; "
+            f"{streak} connections to the archive refused or timed out in a row; "
             f"stop and wait before trying again: {error}"
         )
 
@@ -230,14 +231,17 @@ class _Pacer:
 
 
 class _Streak:
-    """Count refused connections in a row, across every lookup in a process."""
+    """
+    Count connections refused or timed out in a row, across every lookup in a
+    process.
+    """
 
     def __init__(self) -> None:
         self._count = 0
         self._lock = threading.Lock()
 
     def refused(self) -> int:
-        """Count one more refused connection; returns the streak so far."""
+        """Count one more connection that did not open; returns the streak so far."""
         with self._lock:
             self._count += 1
             return self._count
@@ -776,8 +780,8 @@ def get_url_records(
             package paces is held for the error's `pause` seconds.
         CDXResponseError: Any other answer that is not CDX data, once its
             retries run out. The two above are subclasses of it.
-        ArchiveUnreachable: Connections were refused `REFUSED_STREAK` times
-            in a row, across lookups.
+        ArchiveUnreachable: Connections were refused, or timed out before they
+            opened, `REFUSED_STREAK` times in a row, across lookups.
     """
     emit = _emitter(on_event, log_path, run_id)
     if end_timestamp is None:
@@ -942,11 +946,13 @@ def get_url_list_snapshots(
     A URL with no snapshots gets a header-only CSV. An error on one URL is
     printed and the run goes on, except for `ArchiveUnreachable`: the run
     stops there, emits its `batch` event with `stopped` naming the error, and
-    raises it, since each further URL would be one more refused connection.
+    raises it, since each further URL would be one more connection that does
+    not open.
 
     Raises:
-        ArchiveUnreachable: Connections were refused `REFUSED_STREAK` times
-            in a row. URLs after the one it stopped on were not looked up.
+        ArchiveUnreachable: Connections were refused, or timed out before they
+            opened, `REFUSED_STREAK` times in a row. URLs after the one it
+            stopped on were not looked up.
     """
     assert output_directory is not None, "output_directory must be specified"
     emit = _emitter(on_event, log_path, run_id, save_log=save_log)

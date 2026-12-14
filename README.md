@@ -199,8 +199,8 @@ at one request every 10 seconds, of about 215 lookups and 150 fetches, had none.
   20 s, plus up to 5 s), or for the `Retry-After` the response names, up to 300 s, and
   is logged as a warning on the `wayback` logger and as a `retry` event (see
   [Logging requests](#logging-requests)).
-- **Stops when the archive stops answering.** Three refused connections in a row,
-  counted across lookups, raise `ArchiveUnreachable` in place of another retry, since a
+- **Stops when the archive stops answering.** Three connections in a row that are
+  refused, or time out before they open, counted across lookups, raise `ArchiveUnreachable` in place of another retry, since a
   block can outlast a backoff and more attempts may extend it. Any answer from the
   server ends the streak. Until one comes, each further lookup makes one attempt and
   raises again. `get_url_list_snapshots` stops its run on this error.
@@ -218,7 +218,7 @@ error. It carries the response's `status`, `content_type`, the request `url`, th
 | `CDXRefused` | 401 or 403. The server answers some single-URL queries with a 403 page reading "This type of CDX query requires authorization", and gives the same answer on a retry | No |
 | `RateLimited` | 429 | No; the pacer is held |
 | `CDXResponseError` | Any other status outside 2xx, or a 2xx body that is not CDX text (an HTML page, a line that is not a record) | 500, 502, 503, and 504 only |
-| `ArchiveUnreachable` | Three refused connections in a row | No |
+| `ArchiveUnreachable` | Three connections in a row refused, or timed out before they opened | No |
 
 `CDXRefused` and `RateLimited` are subclasses of `CDXResponseError`. All four subclass
 waybackpy's `WaybackError`, as do its `BlockedSiteError` (a site excluded from the
