@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-30
+
+### Changed
+
+- Maintenance: the test and release workflows, the development tooling, and the locked
+  dependencies are brought up to date. No change to the library's behavior or API
+
 ## [0.4.0] - 2026-12-13
 
 ### Added
@@ -162,7 +169,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - PyPI publish workflow, disabled behind the `PUBLISH_ENABLED` repository variable
 - Dependabot with grouped weekly updates
 
-[Unreleased]: https://github.com/gitronald/wayback/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/gitronald/wayback/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/gitronald/wayback/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/gitronald/wayback/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/gitronald/wayback/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/gitronald/wayback/compare/v0.2.0...v0.3.0
