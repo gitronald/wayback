@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Maintenance: the test and release workflows, the development tooling, and the locked
+  dependencies are brought up to date. No change to the library's behavior or API
+
 ## [0.4.0] - 2026-12-13
 
 ### Added
