@@ -9,7 +9,7 @@ import textwrap
 import threading
 import warnings
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from urllib.parse import parse_qsl, urlsplit
 
 import polars as pl
@@ -54,14 +54,14 @@ FORBIDDEN_HTML = """<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 3.2 Final//EN">
 class FakeCDX:
     """Stand-in for the CDX server: records each request and answers it."""
 
-    calls: list[dict[str, Any]] = []
-    rows: list[str] = []
+    calls: ClassVar[list[dict[str, Any]]] = []
+    rows: ClassVar[list[str]] = []
     # URLs whose connection is refused, and URLs answered 403
-    refuse: set[str] = set()
-    forbid: set[str] = set()
+    refuse: ClassVar[set[str]] = set()
+    forbid: ClassVar[set[str]] = set()
     # One per request, in order, before any request is answered from `rows`:
     # an exception is raised, a response is returned
-    errors: list[Exception | requests.Response] = []
+    errors: ClassVar[list[Exception | requests.Response]] = []
 
     @staticmethod
     def send(url: str, user_agent: str, timeout: float) -> requests.Response:
